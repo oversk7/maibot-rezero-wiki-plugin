@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "oversky.rezero-wiki",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "name": "Re:Zero 资料查询",
   "description": "对接 Re:Zero 中文 Fandom Wiki，查询《从零开始的异世界生活》角色人设、性格、剧情经历与术语设定，供群友查询与机器人聊天引用。",
   "author": {

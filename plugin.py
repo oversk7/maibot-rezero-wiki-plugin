@@ -31,12 +31,12 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 
-from maibot_sdk import Command, Field, MaiBotPlugin, PluginConfigBase, Tool
-from maibot_sdk.types import ToolParameterInfo, ToolParamType
+from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
+from maibot_sdk.types import HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.2.0"
 
 # ═══════════════════════════════════════════════════════════════════════
 # Wiki 接口常量
@@ -84,6 +84,27 @@ _SECTION_PRIORITY = {
     "你知道吗": 5, "你知道嗎": 5, "趣闻": 5, "趣聞": 5, "琐事": 5, "瑣事": 5,
     "语录": 5, "語錄": 5, "台词": 5, "台詞": 5,
 }
+
+
+# 主线章节(Arc)页：Fandom 上以「小说:N章」承载每一章的概述与梗概
+_ARC_PAGE_FMT = "小说:%d章"
+_OUTLINE_HEADER = (
+    "【Re:Zero 章节梗概·参考资料】以下是《Re:从零开始的异世界生活》按主线章(Arc)划分的剧情概要，"
+    "仅供你把握整体剧情脉络与时间线；回答涉及具体人物、关系或设定细节时，"
+    "请调用 query_rezero_wiki 工具核对真实资料，不要仅凭以下概要臆测。"
+)
+# “smart”注入模式下，用于判断对话是否与 Re:Zero 相关的关键词（命中才注入）
+_REZERO_MARKERS = (
+    "re0", "re:0", "rezero", "re:zero", "从零开始", "异世界生活", "瑞零",
+    "菜月", "昴", "爱蜜莉雅", "艾米莉雅", "艾蜜莉雅", "雷姆", "拉姆", "碧翠丝", "贝阿朵",
+    "艾姬多娜", "围巾多娜", "多娜狐", "罗兹瓦尔", "菲鲁特", "普莉希拉", "库珥修", "库柳修",
+    "安娜塔西亚", "尤里乌斯", "由里乌斯", "莱因哈鲁特", "felt", "emilia", "subaru", "rem",
+    "魔女教", "死亡回归", "死归", "王选", "嫉妒魔女", "大罪魔女", "大罪司教", "权能", "魔女因子",
+    "白鲸", "圣域", "贤者塔", "暴食", "怠惰", "强欲", "傲慢", "色欲", "愤怒", "暴怒",
+    "精灵", "龙历", "卢克尼卡", "佛拉基亚", "帕克", "厄齐多娜",
+    # 粉丝圈常用角色简称/外号
+    "486", "emt", "6154", "贝蒂", "beako", "拉姆酱", "莎缇拉", "satella",
+)
 
 
 class RezeroWikiError(RuntimeError):
@@ -344,6 +365,25 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: max(1, limit - 1)].rstrip() + "…"
 
 
+def _section_text(ext: "PageExtractor", names: Tuple[str, ...]) -> str:
+    """返回首个匹配小节名的正文（多段拼接），找不到返回空串。"""
+    for head, paras in ext.sections[1:]:
+        if head.strip() in names:
+            return "\n".join(p for p in paras if len(p) >= 8)
+    return ""
+
+
+def _lead_text(ext: "PageExtractor") -> str:
+    """返回导语（首节）正文。"""
+    return "\n".join(p for p in ext.sections[0][1] if len(p) >= 8)
+
+
+def _mentions_rezero(*texts: str) -> bool:
+    """文本中是否出现 Re:Zero 相关标记词（用于 smart 注入门控）。"""
+    hay = " ".join(str(t or "") for t in texts).lower()
+    return any(mk in hay for mk in _REZERO_MARKERS)
+
+
 def _infobox_rows(pairs: List[Tuple[str, str]], max_fields: int) -> List[str]:
     rows: List[str] = []
     seen = set()
@@ -499,6 +539,20 @@ class SettingsSection(PluginConfigBase):
         default=True, description="词条详情末尾是否附带相关条目，便于在同名/译名间切换",
         json_schema_extra={"label": "附带相关条目"},
     )
+    outline_inject: str = Field(
+        default="smart",
+        description="是否把主线章节梗概作为常驻上下文注入机器人提示词："
+                    "smart=仅当对话涉及 Re:Zero 时注入；always=每次回复都注入；off=关闭",
+        json_schema_extra={"label": "章节梗概注入模式", "hint": "smart / always / off"},
+    )
+    outline_arc_max: int = Field(
+        default=10, ge=1, le=30, description="构建章节梗概时探测的最大章号（小说:N章）",
+        json_schema_extra={"label": "章节探测上限"},
+    )
+    outline_arc_chars: int = Field(
+        default=240, ge=60, le=1200, description="常驻注入时每章梗概保留的字符数（越大越详尽也越占上下文）",
+        json_schema_extra={"label": "每章梗概字数"},
+    )
 
 
 class RezeroWikiConfig(PluginConfigBase):
@@ -518,12 +572,25 @@ class RezeroWikiPlugin(MaiBotPlugin):
 
     config_model = RezeroWikiConfig
 
+    def __init__(self) -> None:
+        super().__init__()
+        # 主线章节梗概缓存（构建一次，常驻复用；进程级，重载时重建）
+        self._outline_cache: str = ""
+        self._outline_building: bool = False
+        self._outline_lock = asyncio.Lock()
+
     # ── 生命周期 ──────────────────────────────────────────────────────
 
     async def on_load(self) -> None:
+        # 后台预热章节梗概缓存，避免首次注入/查询时阻塞
+        try:
+            asyncio.create_task(self._ensure_outline())
+        except RuntimeError:
+            pass  # 无运行中的事件循环时跳过预热，留待首次调用惰性构建
         logger.info("Re:Zero 资料查询插件(v%s) 初始化完成。", PLUGIN_VERSION)
 
     async def on_unload(self) -> None:
+        self._outline_cache = ""
         logger.info("Re:Zero 资料查询插件已卸载。")
 
     async def on_config_update(self, scope: str, config_data: dict, version: str) -> None:
@@ -590,6 +657,73 @@ class RezeroWikiPlugin(MaiBotPlugin):
             max_fields=s.max_fields, total_budget=s.max_chars,
             section_cap=s.section_chars, show_candidates=False,
         )
+
+    # ── 主线章节梗概（常驻上下文） ────────────────────────────────────
+
+    async def _build_outline(self) -> str:
+        """抓取「小说:N章」各章概述，拼成紧凑的主线章节梗概骨架。"""
+        client = self._client()
+        per = self.config.settings.outline_arc_chars
+        arc_max = self.config.settings.outline_arc_max
+        lines: List[str] = [_OUTLINE_HEADER]
+        found = 0
+        for n in range(1, arc_max + 1):
+            try:
+                html = await asyncio.to_thread(client.page_html, _ARC_PAGE_FMT % n)
+            except Exception:  # noqa: BLE001
+                continue
+            if not html:
+                continue
+            ext = PageExtractor()
+            ext.feed(html)
+            text = _section_text(ext, ("概述", "概要", "简介")) or _lead_text(ext) \
+                or _section_text(ext, ("梗概",))
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) < 12:
+                continue
+            found += 1
+            lines.append(f"【第{n}章】{_clip(text, per)}")
+        return "\n".join(lines) if found else ""
+
+    async def _ensure_outline(self) -> str:
+        """惰性构建并缓存章节梗概（并发安全）。"""
+        if self._outline_cache:
+            return self._outline_cache
+        async with self._outline_lock:
+            if self._outline_cache:
+                return self._outline_cache
+            self._outline_building = True
+            try:
+                self._outline_cache = await self._build_outline()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("构建 Re:Zero 章节梗概失败: %s", exc, exc_info=True)
+                self._outline_cache = ""
+            finally:
+                self._outline_building = False
+            return self._outline_cache
+
+    async def _arc_detail(self, arc_no: int) -> Optional[str]:
+        """某一章的较详细梗概（概述 + 梗概），用于按章查询。"""
+        s = self.config.settings
+        try:
+            html = await asyncio.to_thread(self._client().page_html, _ARC_PAGE_FMT % arc_no)
+        except Exception:  # noqa: BLE001
+            return None
+        if not html:
+            return None
+        ext = PageExtractor()
+        ext.feed(html)
+        overview = _section_text(ext, ("概述", "概要", "简介")) or _lead_text(ext)
+        synopsis = _section_text(ext, ("梗概",))
+        if not overview and not synopsis:
+            return None
+        lines = [f"📖 《Re:Zero》第{arc_no}章 剧情梗概"]
+        if overview:
+            lines += ["", _clip(overview, max(s.outline_arc_chars, 400))]
+        if synopsis:
+            lines += ["", "— 详细梗概 —", _clip(synopsis, s.max_chars)]
+        lines.append(f"（来源：Re:Zero 中文 Wiki · {_ARTICLE_BASE}{urllib.parse.quote(_ARC_PAGE_FMT % arc_no)}）")
+        return "\n".join(lines)
 
     # ── 命令：词条查询 ─────────────────────────────────────────────────
 
@@ -667,6 +801,72 @@ class RezeroWikiPlugin(MaiBotPlugin):
         await self.ctx.send.text("🎲 随机词条\n" + detail, stream_id)
         return True, "随机词条完成", 1
 
+    # ── 命令：主线章节梗概 ─────────────────────────────────────────────
+
+    @Command(
+        "rezero_wiki_outline",
+        description="查看 Re:Zero 主线章节梗概总览或某一章详情。格式：/re0剧情 [章号]",
+        pattern=r"^[/／](?:re0|RE0|Re0|瑞零)剧情(?:\s+(\d+))?$",
+        aliases=[],
+    )
+    async def handle_outline(self, stream_id: str = "", text: str = "", **kwargs: Any):
+        m = re.match(r"^[/／](?:re0|RE0|Re0|瑞零)剧情(?:\s+(\d+))?$", (text or "").strip())
+        arc_str = (m.group(1) if (m and m.group(1)) else "")
+        try:
+            if arc_str:
+                detail = await self._arc_detail(int(arc_str))
+                if detail is None:
+                    await self.ctx.send.text(f"❌ 没找到第{arc_str}章的梗概（章号可能超出范围）", stream_id)
+                    return False, "无该章节", 1
+                await self.ctx.send.text(detail, stream_id)
+            else:
+                outline = await self._ensure_outline()
+                if not outline:
+                    await self.ctx.send.text("❌ 暂时取不到章节梗概，请稍后再试", stream_id)
+                    return False, "无梗概", 1
+                await self.ctx.send.text(outline, stream_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Re:Zero 章节梗概查询异常: %s", exc, exc_info=True)
+            await self.ctx.send.text("❌ 查询出错，请稍后再试", stream_id)
+            return False, "梗概异常", 1
+        return True, "章节梗概完成", 1
+
+    # ── Hook：把章节梗概作为常驻上下文注入回复提示词 ──────────────────
+
+    @HookHandler(
+        "maisaka.replyer.before_request",
+        name="rezero_inject_outline",
+        mode=HookMode.BLOCKING,
+        order=HookOrder.NORMAL,
+    )
+    async def hook_inject_outline(self, **kwargs: Any):
+        """在 replyer 发起请求前，把 Re:Zero 主线章节梗概追加进 extra_prompt。
+
+        - off：不注入；always：每次都注入；smart：仅当参考信息/回复理由涉及 Re:Zero。
+        - 仅使用已构建的缓存，绝不在回复热路径上发起网络请求；任何异常都静默放行。
+        """
+        try:
+            mode = (self.config.settings.outline_inject or "smart").strip().lower()
+            if mode == "off":
+                return None
+            outline = self._outline_cache
+            if not outline:
+                # 缓存未就绪：后台构建，本轮不注入
+                if not self._outline_building:
+                    asyncio.create_task(self._ensure_outline())
+                return None
+            if mode not in ("always", "smart"):
+                mode = "smart"
+            if mode == "smart" and not _mentions_rezero(
+                kwargs.get("reference_info"), kwargs.get("reply_reason")
+            ):
+                return None
+            prev = str(kwargs.get("extra_prompt") or "")
+            kwargs["extra_prompt"] = (prev + "\n\n" + outline) if prev.strip() else outline
+            return {"action": "continue", "modified_kwargs": kwargs}
+        except Exception:  # noqa: BLE001 — 回复热路径，绝不抛出
+            return None
+
     # ── 工具：供机器人在对话中自主调用 ────────────────────────────────
 
     @Tool(
@@ -677,6 +877,7 @@ class RezeroWikiPlugin(MaiBotPlugin):
             "只要对话涉及 Re:Zero 的任意人物、剧情、设定、人物关系，都应先调用本工具核对，再据此回答或吐槽；"
             "切勿凭记忆作答——Re:Zero 设定庞杂、人物众多，且常有同名或译名差异，仅凭印象极易张冠李戴。"
             "若问题涉及两个角色的关系，可分别对两者各查询一次。"
+            "若只是想把握剧情脉络或某事件属于第几章，可改用 query_rezero_story_outline。"
         ),
         parameters=[
             ToolParameterInfo(
@@ -728,6 +929,40 @@ class RezeroWikiPlugin(MaiBotPlugin):
         return {
             "name": "search_rezero_wiki",
             "content": format_search(keyword, titles, limit=self.config.settings.search_limit),
+        }
+
+    @Tool(
+        "query_rezero_story_outline",
+        description=(
+            "获取《Re:从零开始的异世界生活》(Re:Zero) 按主线章(Arc)划分的剧情梗概总览，"
+            "用于把握整体剧情脉络、时间线与各章主题，快速判断某事件/人物属于第几章。"
+            "聊到 Re:Zero 剧情走向、章节顺序、『某段剧情发生在哪一章』时调用；"
+            "需要具体人物/设定细节，再用 query_rezero_wiki 查对应词条。"
+            "可选参数 arc 指定查看某一章更详细的梗概（如 arc=4）。"
+        ),
+        parameters=[
+            ToolParameterInfo(
+                name="arc", param_type=ToolParamType.STRING, required=False,
+                description="章号（如 4）；留空返回全部主线章节总览",
+            ),
+        ],
+    )
+    async def tool_query_outline(self, arc: str = "", **kwargs: Any):
+        arc = str(arc or "").strip()
+        try:
+            if arc.isdigit():
+                detail = await self._arc_detail(int(arc))
+                return {
+                    "name": "query_rezero_story_outline",
+                    "content": detail or f"未找到第{arc}章的梗概",
+                }
+            outline = await self._ensure_outline()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("工具查询章节梗概失败: %s", exc, exc_info=True)
+            return {"name": "query_rezero_story_outline", "content": f"查询章节梗概失败：{exc}"}
+        return {
+            "name": "query_rezero_story_outline",
+            "content": outline or "暂时取不到章节梗概",
         }
 
 

@@ -1,10 +1,10 @@
 # ============================================================
-# Re:Zero 资料查询插件 v1.1.1 — 配置
+# Re:Zero 资料查询插件 v1.2.0 — 配置
 # ============================================================
 
 [plugin]
 name = "rezero_wiki_plugin"
-config_version = "1.1.1"
+config_version = "1.2.0"
 enabled = true
 
 [settings]
@@ -22,3 +22,14 @@ tool_max_chars = 8000
 search_limit = 10
 # 词条详情末尾是否附带「相关条目」，便于在同名/译名间切换
 show_candidates = true
+
+# —— 主线章节梗概（常驻上下文） ——
+# 是否把按章(Arc)划分的剧情梗概作为常驻上下文注入机器人提示词：
+#   smart  = 仅当对话涉及 Re:Zero 时注入（默认，避免污染无关聊天）
+#   always = 每次回复都注入（最省事，但每条回复都会带上梗概）
+#   off    = 关闭注入（仍可用 /re0剧情 命令与 query_rezero_story_outline 工具）
+outline_inject = "smart"
+# 构建章节梗概时探测的最大章号（小说:N章）
+outline_arc_max = 10
+# 常驻注入时每章梗概保留的字符数（越大越详尽，也越占上下文）
+outline_arc_chars = 240
