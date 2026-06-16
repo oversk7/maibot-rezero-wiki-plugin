@@ -36,7 +36,7 @@ from maibot_sdk.types import HookMode, HookOrder, ToolParameterInfo, ToolParamTy
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 
 # ═══════════════════════════════════════════════════════════════════════
 # Wiki 接口常量
@@ -336,6 +336,18 @@ def rank_pool(query: str, explicit: List[str], search: List[str]) -> List[str]:
     if not pool:
         return []
 
+    # 子页（X/关系、X/图库、X/猫语 等）通常不是用户想要的目标，把其父页一并补入排序。
+    # 父页常与用户输入精确同名（含跨译名重定向，如「雷古勒斯」→「雷格鲁斯·柯尼亚斯」），
+    # 能纠正「搜出 /关系 子页而非人物本身」的问题。
+    for t in list(pool):
+        if "/" in t:
+            parent = t.rsplit("/", 1)[0]
+            if parent and parent not in seen:
+                seen.add(parent)
+                pool.append(parent)
+
+    explicit_set = set(explicit)
+
     def score(item: Tuple[int, str]) -> float:
         idx, title = item
         bare, pre = _bare(title), _prefix(title)
@@ -346,13 +358,13 @@ def rank_pool(query: str, explicit: List[str], search: List[str]) -> List[str]:
             s += 25
         elif query in bare:
             s += 8
-        if "/" not in title:          # 主页面优先于 /关系 /图库 /猫语 等子页
-            s += 12
+        # 子页强惩罚：除非没有任何主页面候选，否则不让 /关系 /图库 /猫语 等成为主结果
+        s += 12 if "/" not in title else -45
         s += _PREFIX_PRIORITY.get(pre, 0)
         if pre in _PREFIX_NOISE:
             s -= 30
-        if title in explicit:
-            s += 6
+        if title in explicit_set:     # 重定向解析出的规范页，置信度高
+            s += 10
         s += max(0, 10 - idx) * 0.4   # 轻微的相关度次序加权
         return s
 
