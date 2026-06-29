@@ -1,0 +1,33 @@
+{
+  "manifest_version": 2,
+  "id": "oversky.rezero-wiki",
+  "version": "1.3.0",
+  "name": "Re:Zero 资料查询",
+  "description": "对接 Re:Zero 中文 Fandom Wiki，查询《从零开始的异世界生活》角色人设、性格、剧情经历与术语设定，供群友查询与机器人聊天引用。",
+  "author": {
+    "name": "OverSky",
+    "url": "https://github.com/oversk7"
+  },
+  "license": "MIT",
+  "urls": {
+    "repository": "https://github.com/oversk7/maibot-rezero-wiki-plugin",
+    "homepage": "https://github.com/oversk7/maibot-rezero-wiki-plugin",
+    "documentation": "https://github.com/oversk7/maibot-rezero-wiki-plugin/blob/main/README.md",
+    "issues": "https://github.com/oversk7/maibot-rezero-wiki-plugin/issues"
+  },
+  "host_application": {
+    "min_version": "1.0.0",
+    "max_version": "1.99.99"
+  },
+  "sdk": {
+    "min_version": "2.0.0",
+    "max_version": "2.99.99"
+  },
+  "dependencies": [],
+  "capabilities": [
+    "send.text"
+  ],
+  "i18n": {
+    "default_locale": "zh-CN"
+  }
+}
